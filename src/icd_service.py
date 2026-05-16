@@ -321,3 +321,98 @@ class ICDService:
                 },
                 ensure_ascii=False,
             )
+
+    @cached(ttl=3600, prefix="icd.suggest")
+    async def suggest_icd_codes(
+        self, clinical_text: str, limit: int = 8
+    ) -> str:
+        """Suggest ICD-10-CM codes from free-text clinical description.
+
+        Uses hybrid BM25 + vector embedding ranking to map clinical notes,
+        discharge summaries, or diagnostic phrases to candidate ICD-10-CM codes.
+        Returns up to *limit* results ordered by combined relevance score.
+
+        Args:
+            clinical_text: Free-text clinical description in Chinese or English
+                (e.g. chief complaint, diagnosis phrase, discharge summary excerpt).
+            limit: Maximum number of suggestions to return (1–15, default 8).
+
+        Returns:
+            JSON string with ``query``, ``count``, and ``suggestions`` list.
+            Each suggestion has ``code``, ``name_zh``, ``name_en``,
+            ``category``, and ``relevance_score``.
+        """
+        limit = min(max(1, limit), 15)
+        vec = await self._embedding_svc.embed(clinical_text) if self._embedding_svc else None
+        vec_str = f"[{','.join(str(x) for x in vec)}]" if vec else None
+
+        async with self.pool.acquire() as conn:
+            if vec_str:
+                rows = await conn.fetch(
+                    """WITH fts AS (
+                           SELECT code,
+                                  ROW_NUMBER() OVER (ORDER BY ts_rank_cd(
+                                      to_tsvector('simple', code || ' ' || COALESCE(name_zh,'') || ' ' || COALESCE(name_en,'')),
+                                      plainto_tsquery('simple', $1)) DESC) AS rank
+                           FROM icd.diagnoses
+                           WHERE to_tsvector('simple', code || ' ' || COALESCE(name_zh,'') || ' ' || COALESCE(name_en,''))
+                                 @@ plainto_tsquery('simple', $1)
+                              OR code ILIKE $2
+                           LIMIT 30
+                       ),
+                       vec AS (
+                           SELECT code,
+                                  ROW_NUMBER() OVER (ORDER BY embedding <=> $3::halfvec) AS rank
+                           FROM icd.diagnosis_embeddings
+                           ORDER BY embedding <=> $3::halfvec LIMIT 30
+                       ),
+                       rrf AS (
+                           SELECT COALESCE(f.code, v.code) AS code,
+                                  COALESCE(1.0/(60+f.rank), 0.0) + COALESCE(1.0/(60+v.rank), 0.0) AS score
+                           FROM fts f FULL OUTER JOIN vec v ON f.code = v.code
+                       )
+                       SELECT d.code, d.name_zh, d.name_en, d.category, rrf.score AS relevance_score
+                       FROM rrf JOIN icd.diagnoses d ON d.code = rrf.code
+                       ORDER BY rrf.score DESC LIMIT $4""",
+                    clinical_text,
+                    f"{clinical_text}%",
+                    vec_str,
+                    limit,
+                )
+            else:
+                rows = await conn.fetch(
+                    """SELECT code, name_zh, name_en, category,
+                              ts_rank_cd(
+                                  to_tsvector('simple', code || ' ' || COALESCE(name_zh,'') || ' ' || COALESCE(name_en,'')),
+                                  plainto_tsquery('simple', $1)) AS relevance_score
+                       FROM icd.diagnoses
+                       WHERE to_tsvector('simple', code || ' ' || COALESCE(name_zh,'') || ' ' || COALESCE(name_en,''))
+                             @@ plainto_tsquery('simple', $1)
+                          OR code ILIKE $2
+                       ORDER BY relevance_score DESC LIMIT $3""",
+                    clinical_text,
+                    f"{clinical_text}%",
+                    limit,
+                )
+
+        suggestions = [
+            {
+                "code": r["code"],
+                "name_zh": r["name_zh"],
+                "name_en": r["name_en"],
+                "category": r["category"],
+                "relevance_score": round(float(r["relevance_score"] or 0), 4),
+            }
+            for r in rows
+        ]
+
+        return json.dumps(
+            {
+                "query": clinical_text,
+                "count": len(suggestions),
+                "suggestions": suggestions,
+                "hint": "Review all suggestions; ICD coding requires clinical judgment and official coding guidelines.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )

@@ -14,6 +14,7 @@ import cache as cache_module
 import database
 import metrics
 from audit import audited
+from clinical_calculator_service import ClinicalCalculatorService
 from clinical_guideline_service import ClinicalGuidelineService
 from config import AppConfig
 from dataset_status import DatasetStatusManager
@@ -22,6 +23,7 @@ from drug_service import DrugService
 from embedding_service import EmbeddingService
 from fhir_condition_service import FHIRConditionService
 from fhir_medication_service import FHIRMedicationService
+from fhir_observation_service import FHIRObservationService
 from food_nutrition_service import FoodNutritionService
 from health_food_service import HealthFoodService
 from icd_service import ICDService
@@ -45,6 +47,8 @@ guideline_service: ClinicalGuidelineService | None = None
 twcore_service: TWCoreService | None = None
 snomed_service: SNOMEDService | None = None
 drug_interaction_service: DrugInteractionService | None = None
+clinical_calculator_service: ClinicalCalculatorService | None = None
+fhir_observation_service: FHIRObservationService | None = None
 
 # FastMCP (streamable-http mode) runs the lifespan once per session, not per
 # process.  Guard all one-time initialization behind a lock + flag so that
@@ -60,6 +64,7 @@ async def lifespan(server):
     global icd_service, drug_service, health_food_service, food_nutrition_service
     global fhir_condition_service, fhir_medication_service, lab_service, guideline_service, twcore_service
     global snomed_service, drug_interaction_service
+    global clinical_calculator_service, fhir_observation_service
     global _init_lock, _initialized, _db_stats_task
 
     # Lazily create the lock (must happen inside the running event loop)
@@ -107,6 +112,8 @@ async def lifespan(server):
                 ("TWCoreService", lambda: TWCoreService(pool)),
                 ("SNOMEDService", lambda: SNOMEDService(pool, embedding_svc)),
                 ("DrugInteractionService", lambda: DrugInteractionService(pool)),
+                ("ClinicalCalculatorService", lambda: ClinicalCalculatorService()),
+                ("FHIRObservationService", lambda: FHIRObservationService(pool)),
             ]:
                 try:
                     svc = factory()
@@ -133,6 +140,10 @@ async def lifespan(server):
                         snomed_service = svc
                     elif name == "DrugInteractionService":
                         drug_interaction_service = svc
+                    elif name == "ClinicalCalculatorService":
+                        clinical_calculator_service = svc
+                    elif name == "FHIRObservationService":
+                        fhir_observation_service = svc
                 except Exception as e:
                     log_error(f"{name} failed to initialize", error=str(e))
 
@@ -1447,6 +1458,11 @@ _TOOL_GROUPS: dict[str, dict[str, object]] = {
                 {"diagnosis_code": "E11.9", "procedure_code": "0BH17EZ"},
             ),
             ("browse_icd_category", "browse_icd_category", {"category": "E11"}),
+            (
+                "suggest_icd_codes",
+                "suggest_icd_codes",
+                {"clinical_text": "第二型糖尿病合併慢性腎臟病第三期", "limit": 8},
+            ),
         ],
     },
     "drug": {
@@ -1542,6 +1558,20 @@ _TOOL_GROUPS: dict[str, dict[str, object]] = {
                     "results_json": '[{"loinc_code":"2345-7","value":126},{"loinc_code":"4548-4","value":7.2},{"loinc_code":"718-7","value":13.5}]',
                     "age": 45,
                     "gender": "M",
+                },
+            ),
+            (
+                "generate_fhir_observation",
+                "generate_fhir_observation",
+                {
+                    "loinc_code": "2345-7",
+                    "value": 126.0,
+                    "unit": "mg/dL",
+                    "patient_id": "patient-001",
+                    "status": "final",
+                    "interpretation": "H",
+                    "reference_range_low": 70.0,
+                    "reference_range_high": 110.0,
                 },
             ),
         ],
@@ -1677,6 +1707,54 @@ _TOOL_GROUPS: dict[str, dict[str, object]] = {
             ),
         ],
     },
+    "calculator": {
+        "category": "Clinical Calculator",
+        "tools": [
+            (
+                "calculate_clinical_score",
+                "calculate_clinical_score",
+                {
+                    "score_type": "chads_vasc",
+                    "params": '{"congestive_heart_failure":false,"hypertension":true,"age":72,"diabetes":true,"stroke_tia_history":false,"vascular_disease":false,"sex_female":false}',
+                },
+            ),
+            (
+                "calculate_clinical_score",
+                "calculate_clinical_score",
+                {
+                    "score_type": "curb65",
+                    "params": '{"confusion":true,"bun_mg_dl":25,"respiratory_rate":28,"systolic_bp":95,"age":70}',
+                },
+            ),
+            (
+                "calculate_clinical_score",
+                "calculate_clinical_score",
+                {
+                    "score_type": "meld",
+                    "params": '{"creatinine_mg_dl":1.8,"bilirubin_mg_dl":3.2,"inr":1.6,"sodium_meq_l":132}',
+                },
+            ),
+            (
+                "calculate_egfr_ckd",
+                "calculate_egfr_ckd",
+                {"serum_creatinine_mg_dl": 1.8, "age": 65, "sex": "male"},
+            ),
+            (
+                "calculate_body_metrics",
+                "calculate_body_metrics",
+                {"weight_kg": 85, "height_cm": 170, "age": 45, "sex": "male", "activity_level": "light"},
+            ),
+            (
+                "build_fhir_bundle",
+                "build_fhir_bundle",
+                {
+                    "resources_json": '[{"resourceType":"Observation","id":"obs-1","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"2345-7"}]},"subject":{"reference":"Patient/patient-001"},"valueQuantity":{"value":126,"unit":"mg/dL"}}]',
+                    "bundle_type": "collection",
+                    "patient_id": "patient-001",
+                },
+            ),
+        ],
+    },
     "system": {
         "category": "System",
         "tools": [("health_check", "health_check", {})],
@@ -1709,11 +1787,12 @@ def _build_tool_maps():
                             tool_selector_examples.setdefault(name, {})
                             .setdefault(field, {})
                         )[field_value] = example
-            if service_key != "system":
+            _always_on = service_key in ("system", "calculator")
+            if not _always_on:
                 if name not in seen_names:
                     tools.append((fn, name))
                     seen_names.add(name)
-        if service_key != "system":
+        if service_key not in ("system", "calculator"):
             service_tools[service_key] = tools
     return tool_category_map, tool_examples, tool_selector_examples, service_tools
 
@@ -2604,6 +2683,10 @@ async def health_check() -> str:
       - `twcore` — TWCore IG CodeSystems (query_twcore_code)
       - `snomed` — SNOMED CT concepts (search_snomed_concept, query_snomed_concept,
         get_snomed_relationships, query_snomed_mapping)
+      - `clinical_calculator` — always-on clinical risk calculators
+        (calculate_clinical_score, calculate_egfr_ckd, calculate_body_metrics)
+      - `fhir_observation` — FHIR R4 Observation / DiagnosticReport / Bundle
+        (generate_fhir_observation, build_fhir_bundle)
 
     A `false` flag means the dataset was not loaded or the service failed to
     initialize; those tools will return a service-unavailable error until the
@@ -2638,10 +2721,12 @@ async def health_check() -> str:
                 "food_nutrition": food_nutrition_service is not None,
                 "fhir_condition": fhir_condition_service is not None,
                 "fhir_medication": fhir_medication_service is not None,
+                "fhir_observation": fhir_observation_service is not None,
                 "lab": lab_service is not None,
                 "guideline": guideline_service is not None,
                 "twcore": twcore_service is not None,
                 "snomed": snomed_service is not None,
+                "clinical_calculator": clinical_calculator_service is not None,
             },
         },
         ensure_ascii=False,
@@ -4348,6 +4433,380 @@ async def query_snomed_mapping(
             indent=2,
         )
     return _json_error("Provide mode as icd or snomed")
+
+
+# ============================================================
+# Group 8: Clinical Decision Support — ICD Coding Assist
+# ============================================================
+
+
+@audited("suggest_icd_codes")
+async def suggest_icd_codes(
+    clinical_text: str,
+    limit: int = 8,
+) -> str:
+    """
+    Suggest ICD-10-CM codes from free-text clinical descriptions (Taiwan EMR coding assist).
+
+    Designed for clinical coders and clinicians entering diagnoses into an EMR — takes
+    a natural-language phrase or clinical note excerpt and returns the most likely
+    ICD-10-CM codes ranked by hybrid BM25 + semantic relevance.
+
+    Use cases:
+    - Chief complaint → probable ICD codes  (e.g. "胸痛呼吸困難" → I21, R07, J80)
+    - Discharge diagnosis phrase → ICD code  (e.g. "type 2 DM with nephropathy" → E11.65)
+    - Partial code lookup  (e.g. "E11" → all E11 sub-codes ranked by relevance to text)
+
+    Search strategy:
+    - BM25 full-text search on code, name_zh, name_en
+    - Semantic vector embedding (1024-dim) re-ranking via HNSW index
+    - Reciprocal rank fusion combining both scores
+
+    Args:
+        clinical_text: Free-text clinical description in Chinese or English,
+                       e.g. ``"第二型糖尿病合併慢性腎臟病第三期"``,
+                       ``"acute MI with ST elevation"``, or ``"hypertension"``.
+        limit: Number of suggestions to return (1–15, default 8).
+
+    Response fields per suggestion:
+    - `code` — ICD-10-CM code
+    - `name_zh` — Chinese diagnosis name
+    - `name_en` — English diagnosis name
+    - `category` — ICD category (first 3 chars)
+    - `relevance_score` — combined hybrid search score (higher = more relevant)
+
+    Note: ICD coding requires clinical judgment and should follow official Taiwan NHI
+    coding guidelines. This tool provides decision support, not authoritative coding.
+    """
+    if icd_service is None:
+        return _svc_unavailable("ICD")
+    return await icd_service.suggest_icd_codes(clinical_text, limit)
+
+
+# ============================================================
+# Group 9: Clinical Calculators (always-on — no dataset dependency)
+# ============================================================
+
+
+@mcp.tool(annotations=_READ_ONLY)
+@audited("calculate_clinical_score")
+async def calculate_clinical_score(
+    score_type: Literal[
+        "chads_vasc", "has_bled", "curb65", "wells_dvt", "wells_pe",
+        "child_pugh", "meld", "framingham_cvd"
+    ],
+    params: str,
+) -> str:
+    """
+    Calculate clinical risk scores for common decision points in Taiwan EMR workflows.
+
+    Available score types:
+    - `chads_vasc` — CHA₂DS₂-VASc stroke risk in atrial fibrillation (ESC 2020).
+      Determines anticoagulation recommendation.
+    - `has_bled` — Major bleeding risk score for anticoagulated AF patients.
+      Identifies modifiable bleeding risk factors.
+    - `curb65` — Community-acquired pneumonia severity (BTS 2009).
+      Guides inpatient vs. outpatient management.
+    - `wells_dvt` — Deep vein thrombosis pretest probability.
+      Guides D-dimer / ultrasound ordering.
+    - `wells_pe` — Pulmonary embolism pretest probability.
+      Guides D-dimer / CTPA ordering.
+    - `child_pugh` — Hepatic cirrhosis severity (Child-Pugh A/B/C).
+      Used for drug dosing and surgical risk in liver disease.
+    - `meld` — Model for End-stage Liver Disease (MELD / MELD-Na).
+      Liver transplant prioritization and 90-day mortality estimate.
+    - `framingham_cvd` — Framingham 10-year cardiovascular disease risk (Wilson 2008).
+      Guides statin and antihypertensive therapy decisions.
+
+    Args:
+        score_type: One of the score type strings listed above.
+        params: JSON object string with the required parameters for the chosen score.
+
+    Parameter reference by score_type:
+
+    **chads_vasc** (all boolean):
+      `congestive_heart_failure`, `hypertension`, `age` (int), `diabetes`,
+      `stroke_tia_history`, `vascular_disease`, `sex_female`
+
+    **has_bled** (all boolean):
+      `uncontrolled_hypertension`, `renal_dysfunction`, `liver_dysfunction`,
+      `stroke_history`, `prior_bleeding`, `labile_inr`, `age_over_65`,
+      `antiplatelet_nsaid_use`, `alcohol_use`
+
+    **curb65**:
+      `confusion` (bool), `urea_mmol_l` (float, optional), `bun_mg_dl` (float, optional),
+      `respiratory_rate` (int, optional), `systolic_bp` (int, optional),
+      `diastolic_bp` (int, optional), `age` (int, optional)
+
+    **wells_dvt** (all boolean):
+      `active_cancer`, `paralysis_or_immobilization`, `bedridden_or_recent_surgery`,
+      `localized_tenderness`, `entire_leg_swollen`, `calf_swelling_3cm`,
+      `pitting_edema`, `collateral_veins`, `prior_dvt`,
+      `alternative_diagnosis_equally_likely`
+
+    **wells_pe** (all boolean):
+      `clinical_signs_of_dvt`, `alternative_dx_less_likely`, `heart_rate_over_100`,
+      `immobilization_or_surgery`, `prior_dvt_or_pe`, `hemoptysis`, `malignancy`
+
+    **child_pugh**:
+      `encephalopathy_grade` (int 0–4), `ascites` ("none"|"mild"|"moderate_severe"),
+      `bilirubin_mg_dl` (float), `albumin_g_dl` (float),
+      `inr` (float, optional), `pt_prolongation_sec` (float, optional)
+
+    **meld**:
+      `creatinine_mg_dl` (float), `bilirubin_mg_dl` (float), `inr` (float),
+      `sodium_meq_l` (float, optional — for MELD-Na)
+
+    **framingham_cvd**:
+      `age` (int), `sex` ("male"|"female"),
+      `total_cholesterol_mg_dl` (float), `hdl_cholesterol_mg_dl` (float),
+      `systolic_bp` (int), `bp_treated` (bool), `smoker` (bool), `diabetic` (bool)
+
+    Example call:
+    ```json
+    {
+      "score_type": "chads_vasc",
+      "params": "{\"congestive_heart_failure\":false,\"hypertension\":true,\"age\":72,\"diabetes\":true,\"stroke_tia_history\":false,\"vascular_disease\":false,\"sex_female\":false}"
+    }
+    ```
+    """
+    if clinical_calculator_service is None:
+        return _svc_unavailable("ClinicalCalculator")
+    try:
+        p = json.loads(params) if isinstance(params, str) else params
+    except json.JSONDecodeError as e:
+        return _json_error(f"Invalid params JSON: {e}")
+
+    try:
+        method_map = {
+            "chads_vasc": clinical_calculator_service.chads_vasc,
+            "has_bled": clinical_calculator_service.has_bled,
+            "curb65": clinical_calculator_service.curb65,
+            "wells_dvt": clinical_calculator_service.wells_dvt,
+            "wells_pe": clinical_calculator_service.wells_pe,
+            "child_pugh": clinical_calculator_service.child_pugh,
+            "meld": clinical_calculator_service.meld,
+            "framingham_cvd": clinical_calculator_service.framingham_cvd,
+        }
+        method = method_map.get(score_type)
+        if method is None:
+            return _json_error(f"Unknown score_type: {score_type}. Valid: {list(method_map)}")
+        result = method(**p)
+        return json.dumps({"score_type": score_type, **result}, ensure_ascii=False, indent=2)
+    except TypeError as e:
+        return _json_error(f"Missing or invalid parameter: {e}")
+    except Exception as e:
+        return _json_error(f"Calculation error: {e}")
+
+
+@mcp.tool(annotations=_READ_ONLY)
+@audited("calculate_egfr_ckd")
+async def calculate_egfr_ckd(
+    serum_creatinine_mg_dl: float,
+    age: int,
+    sex: Literal["male", "female"],
+    serum_creatinine_umol_l: float = 0.0,
+) -> str:
+    """
+    Calculate eGFR using the CKD-EPI 2021 (race-free) equation and stage CKD.
+
+    Critical for Taiwan EMR workflows involving drug dosing, NHI reimbursement
+    criteria (many drugs require eGFR ≥ threshold), and nephrology referral decisions.
+
+    Equation: CKD-EPI 2021 (race-free, creatinine-based) — endorsed by KDIGO 2024.
+    Does NOT use race as a variable (previous CKD-EPI 2009 did).
+
+    Returns:
+    - `egfr_ml_min_1_73m2` — calculated eGFR
+    - `ckd_stage` — G1 through G5 per KDIGO staging
+    - `ckd_description` — human-readable stage description
+    - `dose_adjustment_flags` — drug-specific warnings (Metformin, NSAIDs, SGLT2i)
+    - `nephrology_referral_recommended` — boolean flag (true when eGFR < 30)
+
+    Args:
+        serum_creatinine_mg_dl: Serum creatinine in mg/dL (e.g. 1.2).
+            Set to 0 if providing µmol/L instead.
+        age: Patient age in years.
+        sex: `"male"` or `"female"`.
+        serum_creatinine_umol_l: Serum creatinine in µmol/L (optional alternative
+            unit). Used only when `serum_creatinine_mg_dl` is 0.
+    """
+    if clinical_calculator_service is None:
+        return _svc_unavailable("ClinicalCalculator")
+    result = clinical_calculator_service.egfr_ckd_epi(
+        serum_creatinine_mg_dl=serum_creatinine_mg_dl,
+        age=age,
+        sex=sex,
+        serum_creatinine_umol_l=serum_creatinine_umol_l if serum_creatinine_umol_l > 0 else None,
+    )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool(annotations=_READ_ONLY)
+@audited("calculate_body_metrics")
+async def calculate_body_metrics(
+    weight_kg: float,
+    height_cm: float,
+    age: int,
+    sex: Literal["male", "female"],
+    activity_level: Literal["sedentary", "light", "moderate", "active", "very_active"] = "sedentary",
+) -> str:
+    """
+    Calculate body composition metrics used in Taiwan clinical and nutritional workflows.
+
+    Returns BMI (using Taiwan MOHW Asian thresholds), Ideal Body Weight (Devine formula),
+    Adjusted Body Weight (for obese patients), Body Surface Area (DuBois), and
+    daily caloric needs (Mifflin-St Jeor + activity factor).
+
+    Clinical uses:
+    - IBW / ABW used for weight-based drug dosing (aminoglycosides, vancomycin, heparin)
+    - BSA used for chemotherapy dosing
+    - TDEE used for TPN / enteral nutrition planning
+    - BMI screening per Taiwan MOHW obesity thresholds
+
+    Args:
+        weight_kg: Actual body weight in kg.
+        height_cm: Height in cm.
+        age: Age in years.
+        sex: `"male"` or `"female"`.
+        activity_level: Physical activity level for TDEE calculation.
+          `sedentary` (desk job, little exercise) |
+          `light` (light exercise 1–3 days/week) |
+          `moderate` (moderate exercise 3–5 days/week) |
+          `active` (hard exercise 6–7 days/week) |
+          `very_active` (very hard exercise + physical job)
+    """
+    if clinical_calculator_service is None:
+        return _svc_unavailable("ClinicalCalculator")
+    result = clinical_calculator_service.body_metrics(
+        weight_kg=weight_kg,
+        height_cm=height_cm,
+        age=age,
+        sex=sex,
+        activity_level=activity_level,
+    )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+# ============================================================
+# Group 10: FHIR Observation / DiagnosticReport / Bundle
+# ============================================================
+
+
+@audited("generate_fhir_observation")
+async def generate_fhir_observation(
+    loinc_code: str,
+    value: float,
+    unit: str,
+    patient_id: str,
+    status: Literal["registered", "preliminary", "final", "amended", "corrected", "cancelled"] = "final",
+    interpretation: Literal["N", "H", "L", "HH", "LL", "A", "AA", ""] = "",
+    reference_range_low: float = 0.0,
+    reference_range_high: float = 0.0,
+    effective_datetime: str = "",
+    encounter_id: str = "",
+    performer_id: str = "",
+    note: str = "",
+    use_twcore_profile: bool = True,
+) -> str:
+    """
+    Generate a FHIR R4 Observation resource from a lab result for Taiwan EMR integration.
+
+    Looks up LOINC metadata (display name, Chinese translation, specimen type) from the
+    local LOINC 2.80 database. Applies TWCore IG profile by default, suitable for
+    submission to Taiwan FHIR servers (e.g. HCA interoperability platform).
+
+    Use this to convert structured lab results (from LIS/HIS) into FHIR format for:
+    - Patient summary documents
+    - Cross-hospital data exchange via NHI or HCA
+    - PHR (Personal Health Record) platforms
+    - Clinical trial data collection
+
+    Args:
+        loinc_code: LOINC code for the test, e.g. ``"2345-7"`` (Glucose, serum).
+            Use ``search_loinc`` to find the correct code.
+        value: Numeric result value.
+        unit: UCUM unit string, e.g. ``"mg/dL"``, ``"mmol/L"``, ``"g/dL"``.
+        patient_id: FHIR Patient resource ID (local or NHI-based).
+        status: Observation status per FHIR spec (default ``"final"``).
+        interpretation: Optional flag — `"N"` Normal, `"H"` High, `"L"` Low,
+            `"HH"` Critical High, `"LL"` Critical Low, `"A"` Abnormal. Empty = omit.
+        reference_range_low: Lower bound of normal range (0.0 = omit).
+        reference_range_high: Upper bound of normal range (0.0 = omit).
+        effective_datetime: ISO-8601 datetime string (defaults to current time).
+        encounter_id: FHIR Encounter resource ID (optional).
+        performer_id: FHIR Practitioner resource ID (optional).
+        note: Free-text clinical note (optional).
+        use_twcore_profile: Apply TWCore IG Observation profile (default true).
+    """
+    if fhir_observation_service is None:
+        return _svc_unavailable("FHIRObservation")
+    obs = await fhir_observation_service.create_observation(
+        loinc_code=loinc_code,
+        value=value,
+        unit=unit,
+        patient_id=patient_id,
+        status=status,
+        effective_datetime=effective_datetime or None,
+        performer_id=performer_id or None,
+        encounter_id=encounter_id or None,
+        interpretation=interpretation or None,
+        reference_range_low=reference_range_low if reference_range_low > 0 else None,
+        reference_range_high=reference_range_high if reference_range_high > 0 else None,
+        note=note or None,
+        use_twcore_profile=use_twcore_profile,
+    )
+    return fhir_observation_service.to_json_string(obs)
+
+
+@mcp.tool(annotations=_READ_ONLY)
+@audited("build_fhir_bundle")
+async def build_fhir_bundle(
+    resources_json: str,
+    bundle_type: Literal["transaction", "collection", "document", "batch"] = "collection",
+    patient_id: str = "",
+) -> str:
+    """
+    Assemble FHIR R4 resources into a Bundle for Taiwan EMR system submission.
+
+    Creates a well-formed FHIR Bundle that can be submitted to:
+    - Taiwan HCA (Healthcare Cloud Alliance) FHIR API
+    - Hospital FHIR R4 servers implementing TWCore IG
+    - NHI Personal Health Record (PHR) platform
+    - HL7 Taiwan registered FHIR servers
+
+    Bundle types:
+    - `collection` — A set of resources without transactional semantics (default).
+      Use for patient summaries and data export.
+    - `transaction` — Atomic server write; all entries succeed or fail together.
+      Each entry gets a PUT request element. Use for EMR batch uploads.
+    - `batch` — Like transaction but entries processed independently (partial success OK).
+    - `document` — Clinical document (must have a Composition as first entry).
+
+    Args:
+        resources_json: JSON array string of FHIR resource objects.
+            Example: '[{"resourceType":"Observation",...}, {"resourceType":"Condition",...}]'
+            Accepts output from: query_fhir_condition, query_fhir_medication,
+            generate_fhir_observation (remove outer JSON wrapper first).
+        bundle_type: FHIR Bundle type (default `"collection"`).
+        patient_id: Optional patient ID added as context metadata (not a FHIR element).
+    """
+    if fhir_observation_service is None:
+        return _svc_unavailable("FHIRObservation")
+    try:
+        resources = json.loads(resources_json)
+        if not isinstance(resources, list):
+            resources = [resources]
+    except json.JSONDecodeError as e:
+        return _json_error(f"Invalid resources_json: {e}")
+    bundle = fhir_observation_service.build_bundle(
+        resources=resources,
+        bundle_type=bundle_type,
+        patient_id=patient_id or None,
+    )
+    return fhir_observation_service.to_json_string(bundle)
+
+
 # ============================================================
 # Service → tool mapping (used by DynamicFastMCP for add/remove)
 # health_check is always registered via @mcp.tool() and is excluded here.

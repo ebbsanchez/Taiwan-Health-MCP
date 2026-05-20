@@ -3,7 +3,7 @@ Unit tests for SNOMED CT tool functions in server.py.
 
 Tools covered:
   search_snomed_concept, query_snomed_concept, get_snomed_relationships,
-  query_snomed_mapping
+  query_snomed_mapping, check_snomed_subsumption, expand_snomed_concept
 """
 
 import json
@@ -25,6 +25,21 @@ def _snomed_mock():
     m.get_relationships  = AsyncMock(return_value=[])
     m.map_icd_to_snomed  = AsyncMock(return_value=[])
     m.map_snomed_to_icd  = AsyncMock(return_value=[])
+    m.check_subsumption  = AsyncMock(return_value={
+        "concept_a": 44054006, "concept_b": 73211009,
+        "fsn_a": "Type 2 diabetes mellitus (disorder)",
+        "fsn_b": "Diabetes mellitus (disorder)",
+        "is_subsumed": True, "depth": 1, "source": "precomputed",
+    })
+    m.get_descendants    = AsyncMock(return_value={
+        "concept_id": 73211009, "fsn": "Diabetes mellitus (disorder)",
+        "total": 2,
+        "descendants": [
+            {"concept_id": 44054006, "fsn": "Type 2 diabetes mellitus (disorder)", "depth": 1},
+            {"concept_id": 46635009, "fsn": "Type 1 diabetes mellitus (disorder)", "depth": 1},
+        ],
+        "source": "precomputed", "note": None,
+    })
     return m
 
 
@@ -404,3 +419,106 @@ class TestQuerySnomedMappingNotFound:
         mock_svc.search_concepts.assert_called_once_with("adult onset diabetes", 1)
         assert result["keyword"] == 44054006
         assert result["icd10_mappings"][0]["icd10_code"] == "E11.9"
+
+
+# ── check_snomed_subsumption ──────────────────────────────────────────────────
+
+class TestCheckSnomedSubsumption:
+    @pytest.mark.asyncio
+    async def test_null_guard(self):
+        with patch.object(server, "snomed_service", None):
+            result = json.loads(
+                await server.check_snomed_subsumption(concept_a=44054006, concept_b=73211009)
+            )
+        assert "error" in result
+        assert "SNOMED CT" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_delegates_both_concept_ids(self):
+        mock_svc = _snomed_mock()
+        with patch.object(server, "snomed_service", mock_svc):
+            await server.check_snomed_subsumption(concept_a=44054006, concept_b=73211009)
+        mock_svc.check_subsumption.assert_called_once_with(44054006, 73211009)
+
+    @pytest.mark.asyncio
+    async def test_subsumed_result_structure(self):
+        mock_svc = _snomed_mock()
+        with patch.object(server, "snomed_service", mock_svc):
+            result = json.loads(
+                await server.check_snomed_subsumption(concept_a=44054006, concept_b=73211009)
+            )
+        assert result["is_subsumed"] is True
+        assert result["depth"] == 1
+        assert result["concept_a"] == 44054006
+        assert result["concept_b"] == 73211009
+        assert "fsn_a" in result
+        assert "fsn_b" in result
+
+    @pytest.mark.asyncio
+    async def test_not_subsumed_returns_false(self):
+        mock_svc = _snomed_mock()
+        mock_svc.check_subsumption = AsyncMock(return_value={
+            "concept_a": 44054006, "concept_b": 71388002,
+            "fsn_a": "Type 2 diabetes mellitus (disorder)",
+            "fsn_b": "Procedure (procedure)",
+            "is_subsumed": False, "depth": None, "source": "precomputed",
+        })
+        with patch.object(server, "snomed_service", mock_svc):
+            result = json.loads(
+                await server.check_snomed_subsumption(concept_a=44054006, concept_b=71388002)
+            )
+        assert result["is_subsumed"] is False
+        assert result["depth"] is None
+
+
+# ── expand_snomed_concept ─────────────────────────────────────────────────────
+
+class TestExpandSnomedConcept:
+    @pytest.mark.asyncio
+    async def test_null_guard(self):
+        with patch.object(server, "snomed_service", None):
+            result = json.loads(
+                await server.expand_snomed_concept(concept_id=73211009)
+            )
+        assert "error" in result
+        assert "SNOMED CT" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_delegates_concept_id_and_defaults(self):
+        mock_svc = _snomed_mock()
+        with patch.object(server, "snomed_service", mock_svc):
+            await server.expand_snomed_concept(concept_id=73211009)
+        mock_svc.get_descendants.assert_called_once_with(73211009, None, 200)
+
+    @pytest.mark.asyncio
+    async def test_delegates_max_depth_and_limit(self):
+        mock_svc = _snomed_mock()
+        with patch.object(server, "snomed_service", mock_svc):
+            await server.expand_snomed_concept(concept_id=73211009, max_depth=2, limit=50)
+        mock_svc.get_descendants.assert_called_once_with(73211009, 2, 50)
+
+    @pytest.mark.asyncio
+    async def test_response_structure(self):
+        mock_svc = _snomed_mock()
+        with patch.object(server, "snomed_service", mock_svc):
+            result = json.loads(
+                await server.expand_snomed_concept(concept_id=73211009, max_depth=1)
+            )
+        assert result["concept_id"] == 73211009
+        assert result["total"] == 2
+        assert len(result["descendants"]) == 2
+        assert result["descendants"][0]["depth"] == 1
+
+    @pytest.mark.asyncio
+    async def test_empty_descendants(self):
+        mock_svc = _snomed_mock()
+        mock_svc.get_descendants = AsyncMock(return_value={
+            "concept_id": 44054006, "fsn": "Type 2 diabetes mellitus (disorder)",
+            "total": 0, "descendants": [], "source": "precomputed", "note": None,
+        })
+        with patch.object(server, "snomed_service", mock_svc):
+            result = json.loads(
+                await server.expand_snomed_concept(concept_id=44054006)
+            )
+        assert result["total"] == 0
+        assert result["descendants"] == []

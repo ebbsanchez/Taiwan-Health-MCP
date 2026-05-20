@@ -1615,6 +1615,16 @@ _TOOL_GROUPS: dict[str, dict[str, object]] = {
                 "query_snomed_mapping",
                 {"mode": "snomed", "keyword": "44054006"},
             ),
+            (
+                "check_snomed_subsumption",
+                "check_snomed_subsumption",
+                {"concept_a": 44054006, "concept_b": 73211009},
+            ),
+            (
+                "expand_snomed_concept",
+                "expand_snomed_concept",
+                {"concept_id": 73211009, "max_depth": 2, "limit": 20},
+            ),
         ],
     },
     "fhir_condition": {
@@ -2682,7 +2692,8 @@ async def health_check() -> str:
         query_guideline)
       - `twcore` — TWCore IG CodeSystems (query_twcore_code)
       - `snomed` — SNOMED CT concepts (search_snomed_concept, query_snomed_concept,
-        get_snomed_relationships, query_snomed_mapping)
+        get_snomed_relationships, query_snomed_mapping,
+        check_snomed_subsumption, expand_snomed_concept)
       - `clinical_calculator` — always-on clinical risk calculators
         (calculate_clinical_score, calculate_egfr_ckd, calculate_body_metrics)
       - `fhir_observation` — FHIR R4 Observation / DiagnosticReport / Bundle
@@ -4433,6 +4444,86 @@ async def query_snomed_mapping(
             indent=2,
         )
     return _json_error("Provide mode as icd or snomed")
+
+
+@audited("check_snomed_subsumption")
+async def check_snomed_subsumption(
+    concept_a: int,
+    concept_b: int,
+) -> str:
+    """
+    Check whether SNOMED concept A is a type of (subsumed by) concept B.
+
+    Uses the precomputed IS-A transitive closure — O(1) lookup after data-loader
+    has run `--snomed`. Answers the question: "Is `concept_a` a kind of `concept_b`?"
+
+    Clinical use cases:
+    - Validate whether a recorded condition falls within a specific clinical domain
+      (e.g. "Is this concept a type of Diabetes mellitus?")
+    - Drive CDS rules that need semantic class membership without hard-coding every code
+    - Confirm anatomical specificity (e.g. "Is Left ventricle a part of Heart?")
+
+    Common ancestor concepts:
+    - 73211009  — Diabetes mellitus
+    - 404684003 — Clinical finding
+    - 71388002  — Procedure
+    - 123037004 — Body structure
+
+    Args:
+        concept_a: Candidate child/subtype concept ID (integer).
+        concept_b: Candidate parent/ancestor concept ID (integer).
+
+    Returns:
+        JSON with `is_subsumed` (bool), `depth` (ancestry distance), FSN labels for
+        both concepts, and `source` indicating precomputed vs. on-demand lookup.
+
+    Example: `check_snomed_subsumption(concept_a=44054006, concept_b=73211009)` →
+    `{"is_subsumed": true, "depth": 1, "fsn_a": "Type 2 diabetes mellitus", ...}`
+    """
+    if snomed_service is None:
+        return _svc_unavailable("SNOMED CT")
+    result = await snomed_service.check_subsumption(concept_a, concept_b)
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@audited("expand_snomed_concept")
+async def expand_snomed_concept(
+    concept_id: int,
+    max_depth: int = None,
+    limit: int = 200,
+) -> str:
+    """
+    Expand a SNOMED CT concept to all its descendants (subtypes) in the IS-A hierarchy.
+
+    Uses the precomputed transitive closure for fast multi-level expansion.
+    Returns every concept that IS-A `concept_id` at any depth, optionally bounded
+    by `max_depth`.
+
+    Clinical use cases:
+    - Value-set generation: enumerate all subtypes of "Hypertension" or "Fracture"
+      for quality measure cohort queries
+    - Coding completeness: given a parent code, list all specific child codes a
+      coder might use
+    - CDS trigger expansion: fire a rule for any concept that is a type of
+      "Anticoagulant therapy"
+
+    Args:
+        concept_id: SNOMED CT ancestor concept ID (integer).
+        max_depth: Limit expansion to this many levels deep (1 = direct children only;
+            omit for full transitive expansion).
+        limit: Maximum number of descendants to return (1–500, default 200).
+
+    Returns:
+        JSON with `concept_id`, `fsn`, `total` count, `descendants` list
+        (each entry: `concept_id`, `fsn`, `depth`), and `source`.
+
+    Example: `expand_snomed_concept(concept_id=73211009, max_depth=2)` →
+    returns Type 1 DM, Type 2 DM, Gestational DM, and their direct children.
+    """
+    if snomed_service is None:
+        return _svc_unavailable("SNOMED CT")
+    result = await snomed_service.get_descendants(concept_id, max_depth, limit)
+    return json.dumps(result, ensure_ascii=False, indent=2)
 
 
 # ============================================================

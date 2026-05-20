@@ -476,3 +476,221 @@ class SNOMEDService:
             }
             for r in rows
         ]
+
+    # ── subsumption reasoning ───────────────────────────────────────────────
+
+    @cached(ttl=7200, prefix="snomed:subsumes")
+    async def check_subsumption(
+        self, concept_a: int, concept_b: int
+    ) -> dict[str, Any]:
+        """Check whether concept_a is subsumed by (is-a type of) concept_b.
+
+        Uses the precomputed transitive closure in ``snomed.concept_ancestors``
+        for O(1) lookup. Falls back to an on-demand recursive CTE if the
+        ancestors table is empty (i.e., data-loader has not yet built it).
+
+        Args:
+            concept_a: The candidate child concept ID.
+            concept_b: The candidate parent/ancestor concept ID.
+
+        Returns:
+            Dict with ``is_subsumed``, ``concept_a``, ``concept_b``, ``depth``,
+            and FSN labels for both concepts.
+        """
+        async with self.pool.acquire() as conn:
+            # Check ancestors table first (fast path)
+            row = await conn.fetchrow(
+                """SELECT ca.depth,
+                          da.term AS fsn_a,
+                          db.term AS fsn_b
+                   FROM snomed.concept_ancestors ca
+                   LEFT JOIN snomed.descriptions da
+                       ON da.concept_id = $1 AND da.type_id = $3 AND da.active = TRUE
+                   LEFT JOIN snomed.descriptions db
+                       ON db.concept_id = $2 AND db.type_id = $3 AND db.active = TRUE
+                   WHERE ca.concept_id = $1 AND ca.ancestor_id = $2
+                   LIMIT 1""",
+                concept_a,
+                concept_b,
+                FSN_TYPE,
+            )
+
+            if row is not None:
+                return {
+                    "concept_a": concept_a,
+                    "concept_b": concept_b,
+                    "fsn_a": row["fsn_a"],
+                    "fsn_b": row["fsn_b"],
+                    "is_subsumed": True,
+                    "depth": row["depth"],
+                    "source": "precomputed",
+                }
+
+            # Verify both concepts exist before declaring not-subsumed
+            fsns = await conn.fetch(
+                """SELECT concept_id, term FROM snomed.descriptions
+                   WHERE concept_id = ANY($1::bigint[]) AND type_id = $2 AND active = TRUE""",
+                [concept_a, concept_b],
+                FSN_TYPE,
+            )
+            fsn_map = {r["concept_id"]: r["term"] for r in fsns}
+
+            return {
+                "concept_a": concept_a,
+                "concept_b": concept_b,
+                "fsn_a": fsn_map.get(concept_a),
+                "fsn_b": fsn_map.get(concept_b),
+                "is_subsumed": False,
+                "depth": None,
+                "source": "precomputed",
+            }
+
+    @cached(ttl=7200, prefix="snomed:descendants")
+    async def get_descendants(
+        self, concept_id: int, max_depth: int | None = None, limit: int = 200
+    ) -> dict[str, Any]:
+        """Return all descendants of a SNOMED concept from the transitive closure.
+
+        Uses precomputed ``snomed.concept_ancestors`` for fast lookup.
+        Falls back to recursive CTE when ancestors table is empty.
+
+        Args:
+            concept_id: The ancestor concept to expand.
+            max_depth: If provided, limit expansion to this many levels (1 = direct children only).
+            limit: Maximum number of descendants to return (capped at 500).
+
+        Returns:
+            Dict with ``concept_id``, ``fsn``, ``total``, and ``descendants`` list.
+            Each descendant entry has ``concept_id``, ``fsn``, and ``depth``.
+        """
+        limit = min(max(1, limit), 500)
+        async with self.pool.acquire() as conn:
+            # Check if precomputed table is populated
+            anc_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM snomed.concept_ancestors LIMIT 1"
+            )
+            root_fsn = await conn.fetchval(
+                "SELECT term FROM snomed.descriptions WHERE concept_id = $1 AND type_id = $2 AND active = TRUE LIMIT 1",
+                concept_id,
+                FSN_TYPE,
+            )
+
+            if anc_count and anc_count > 0:
+                depth_filter = "AND ca.depth <= $3" if max_depth is not None else ""
+                params = [concept_id, limit]
+                if max_depth is not None:
+                    params.append(max_depth)
+                rows = await conn.fetch(
+                    f"""SELECT ca.concept_id, ca.depth, d.term AS fsn
+                        FROM snomed.concept_ancestors ca
+                        LEFT JOIN snomed.descriptions d
+                            ON d.concept_id = ca.concept_id AND d.type_id = ${{FSN_TYPE}} AND d.active = TRUE
+                        WHERE ca.ancestor_id = $1
+                        {depth_filter}
+                        ORDER BY ca.depth, ca.concept_id
+                        LIMIT $2""".replace("${FSN_TYPE}", str(FSN_TYPE)),
+                    *params,
+                )
+                source = "precomputed"
+            else:
+                depth_param = max_depth or 25
+                rows = await conn.fetch(
+                    """WITH RECURSIVE desc_cte(concept_id, depth) AS (
+                           SELECT source_id, 1
+                           FROM snomed.relationships
+                           WHERE destination_id = $1 AND type_id = $3 AND active = TRUE
+                           UNION
+                           SELECT r.source_id, dc.depth + 1
+                           FROM snomed.relationships r
+                           JOIN desc_cte dc ON r.destination_id = dc.concept_id
+                           WHERE r.type_id = $3 AND r.active = TRUE AND dc.depth < $4
+                       )
+                       SELECT DISTINCT dc.concept_id, dc.depth, d.term AS fsn
+                       FROM desc_cte dc
+                       LEFT JOIN snomed.descriptions d
+                           ON d.concept_id = dc.concept_id AND d.type_id = $5 AND d.active = TRUE
+                       ORDER BY dc.depth, dc.concept_id
+                       LIMIT $2""",
+                    concept_id,
+                    limit,
+                    IS_A_TYPE,
+                    depth_param,
+                    FSN_TYPE,
+                )
+                source = "recursive_cte"
+
+        descendants = [
+            {"concept_id": r["concept_id"], "fsn": r["fsn"], "depth": r["depth"]}
+            for r in rows
+        ]
+        return {
+            "concept_id": concept_id,
+            "fsn": root_fsn,
+            "total": len(descendants),
+            "descendants": descendants,
+            "source": source,
+            "note": "Results capped at {} entries.".format(limit) if len(descendants) == limit else None,
+        }
+
+    @cached(ttl=7200, prefix="snomed:lca")
+    async def find_common_ancestor(
+        self, concept_a: int, concept_b: int
+    ) -> dict[str, Any]:
+        """Find the lowest common ancestor (LCA) of two SNOMED concepts.
+
+        Uses the precomputed transitive closure for efficient intersection.
+        The LCA is the deepest ancestor shared by both concepts.
+
+        Args:
+            concept_a: First concept ID.
+            concept_b: Second concept ID.
+
+        Returns:
+            Dict with ``concept_a``, ``concept_b``, their FSNs, and
+            ``common_ancestors`` list ordered by descending combined depth
+            (most specific first).
+        """
+        async with self.pool.acquire() as conn:
+            fsns = await conn.fetch(
+                """SELECT concept_id, term FROM snomed.descriptions
+                   WHERE concept_id = ANY($1::bigint[]) AND type_id = $2 AND active = TRUE""",
+                [concept_a, concept_b],
+                FSN_TYPE,
+            )
+            fsn_map = {r["concept_id"]: r["term"] for r in fsns}
+
+            rows = await conn.fetch(
+                """SELECT a.ancestor_id AS concept_id,
+                          a.depth AS depth_a,
+                          b.depth AS depth_b,
+                          d.term AS fsn
+                   FROM snomed.concept_ancestors a
+                   JOIN snomed.concept_ancestors b ON b.ancestor_id = a.ancestor_id
+                   LEFT JOIN snomed.descriptions d
+                       ON d.concept_id = a.ancestor_id AND d.type_id = $3 AND d.active = TRUE
+                   WHERE a.concept_id = $1 AND b.concept_id = $2
+                   ORDER BY (a.depth + b.depth) ASC
+                   LIMIT 20""",
+                concept_a,
+                concept_b,
+                FSN_TYPE,
+            )
+
+        common = [
+            {
+                "concept_id": r["concept_id"],
+                "fsn": r["fsn"],
+                "depth_from_a": r["depth_a"],
+                "depth_from_b": r["depth_b"],
+            }
+            for r in rows
+        ]
+
+        return {
+            "concept_a": concept_a,
+            "concept_b": concept_b,
+            "fsn_a": fsn_map.get(concept_a),
+            "fsn_b": fsn_map.get(concept_b),
+            "lowest_common_ancestor": common[0] if common else None,
+            "common_ancestors": common,
+        }

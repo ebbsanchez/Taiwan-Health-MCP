@@ -495,3 +495,14 @@ CREATE TABLE IF NOT EXISTS snomed.concept_embeddings (
 );
 CREATE INDEX IF NOT EXISTS idx_snomed_emb_hnsw ON snomed.concept_embeddings
     USING hnsw (embedding halfvec_cosine_ops);
+
+-- Precomputed transitive closure: O(1) subsumption checks and fast descendant queries.
+-- Populated by data-loader (--snomed). Each row means concept_id IS-A ancestor_id at given depth.
+CREATE TABLE IF NOT EXISTS snomed.concept_ancestors (
+    concept_id  BIGINT   NOT NULL,
+    ancestor_id BIGINT   NOT NULL,
+    depth       SMALLINT NOT NULL,
+    CONSTRAINT pk_snomed_concept_ancestors PRIMARY KEY (concept_id, ancestor_id)
+);
+CREATE INDEX IF NOT EXISTS idx_snomed_anc_ancestor ON snomed.concept_ancestors (ancestor_id);
+CREATE INDEX IF NOT EXISTS idx_snomed_anc_depth    ON snomed.concept_ancestors (concept_id, depth);

@@ -311,3 +311,37 @@ async def load_snomed(pool: asyncpg.Pool, zip_path: str) -> None:
         f"{len(rel_rows)} relationships, "
         f"{len(icd_map)} ICD-10 map entries."
     )
+
+    # Build transitive closure for O(1) subsumption queries
+    print("  Building transitive closure (concept_ancestors)...")
+    await _build_transitive_closure(pool)
+
+
+async def _build_transitive_closure(pool: asyncpg.Pool) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute("TRUNCATE snomed.concept_ancestors")
+
+        await conn.execute("""
+            INSERT INTO snomed.concept_ancestors (concept_id, ancestor_id, depth)
+            SELECT source_id, destination_id, 1
+            FROM snomed.relationships
+            WHERE type_id = 116680003 AND active = TRUE
+            ON CONFLICT DO NOTHING
+        """)
+
+        prev_depth = 1
+        for next_depth in range(2, 26):
+            result = await conn.execute("""
+                INSERT INTO snomed.concept_ancestors (concept_id, ancestor_id, depth)
+                SELECT DISTINCT a.concept_id, r.destination_id, $1::SMALLINT
+                FROM snomed.concept_ancestors a
+                JOIN snomed.relationships r ON r.source_id = a.ancestor_id
+                    AND r.type_id = 116680003 AND r.active = TRUE
+                WHERE a.depth = $2
+                ON CONFLICT (concept_id, ancestor_id) DO NOTHING
+            """, next_depth, prev_depth)
+            rows_added = int(result.split()[-1])
+            print(f"    depth {next_depth}: {rows_added:,} new ancestor pairs")
+            if rows_added == 0:
+                break
+            prev_depth = next_depth
